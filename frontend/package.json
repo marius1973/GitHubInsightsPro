@@ -13,7 +13,7 @@
     "@sentry/react": "^10.66.0",
     "@tanstack/react-query": "^5.28.0",
     "@tanstack/react-virtual": "^3.14.6",
-    "axios": "^1.6.7",
+    "axios": "^1.18.1",
     "html2canvas": "^1.4.1",
     "jspdf": "^2.5.1",
     "react": "^18.2.0",
