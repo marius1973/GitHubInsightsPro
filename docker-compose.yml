@@ -1,7 +1,6 @@
 version: '3.8'
 
 services:
-  # Redis Cache
   redis:
     image: redis:7-alpine
     container_name: github-insights-redis
@@ -18,7 +17,25 @@ services:
     networks:
       - github-insights
 
-  # Backend API (.NET)
+  postgres:
+    image: postgres:16-alpine
+    container_name: github-insights-postgres
+    ports:
+      - "5432:5432"
+    environment:
+      POSTGRES_USER: insights
+      POSTGRES_PASSWORD: insights
+      POSTGRES_DB: github_insights
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U insights -d github_insights"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - github-insights
+
   backend:
     build:
       context: ./backend
@@ -30,26 +47,52 @@ services:
       - ASPNETCORE_ENVIRONMENT=Production
       - ASPNETCORE_URLS=http://+:8080
       - ConnectionStrings__Redis=redis:6379
+      - ConnectionStrings__Postgres=Host=postgres;Port=5432;Database=github_insights;Username=insights;Password=insights
       - GitHub__Token=${GITHUB_TOKEN:-}
+      - GitHub__ClientId=${GITHUB_CLIENT_ID:-}
+      - GitHub__ClientSecret=${GITHUB_CLIENT_SECRET:-}
+      - GitHub__RedirectUri=${GITHUB_REDIRECT_URI:-http://localhost:5000/api/auth/callback}
+      - App__FrontendUrl=${FRONTEND_URL:-http://localhost:5173}
+      - App__PublicApiUrl=${PUBLIC_API_URL:-http://localhost:5000/api}
+      - Snapshots__IntervalHours=6
+      - Sentry__Dsn=${SENTRY_DSN_BACKEND:-}
+      - Sentry__TracesSampleRate=${SENTRY_TRACES_SAMPLE_RATE:-0.2}
+      - OpenTelemetry__OtlpEndpoint=${OTEL_EXPORTER_OTLP_ENDPOINT:-}
+      - OTEL_EXPORTER_OTLP_ENDPOINT=${OTEL_EXPORTER_OTLP_ENDPOINT:-}
     depends_on:
       redis:
         condition: service_healthy
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8080/health/ready"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 40s
     networks:
       - github-insights
     restart: unless-stopped
 
-  # Frontend (React)
   frontend:
     build:
       context: ./frontend
       dockerfile: Dockerfile
+      args:
+        VITE_API_URL: ${VITE_API_URL:-http://localhost:5000/api}
+        VITE_SENTRY_DSN: ${SENTRY_DSN_FRONTEND:-}
     container_name: github-insights-frontend
     ports:
       - "5173:80"
-    environment:
-      - VITE_API_URL=http://localhost:5000/api
     depends_on:
-      - backend
+      backend:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1/health"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+      start_period: 10s
     networks:
       - github-insights
     restart: unless-stopped
@@ -60,3 +103,4 @@ networks:
 
 volumes:
   redis-data:
+  postgres-data:

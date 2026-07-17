@@ -42,6 +42,8 @@ export function LanguageChart({ data }: Props) {
     color: getColor(lang.language, index),
   }));
 
+  const summary = chartData.map((l) => `${l.name} ${l.value.toFixed(1)}%`).join(', ');
+
   const CustomTooltip = ({ active, payload }: any) => {
     if (active && payload && payload.length) {
       return (
@@ -57,32 +59,36 @@ export function LanguageChart({ data }: Props) {
     return null;
   };
 
-  const renderCustomLabel = ({ cx, cy, midAngle, innerRadius, outerRadius, percent }: any) => {
-    if (percent < 0.05) return null;
-    const RADIAN = Math.PI / 180;
-    const radius = innerRadius + (outerRadius - innerRadius) * 0.5;
-    const x = cx + radius * Math.cos(-midAngle * RADIAN);
-    const y = cy + radius * Math.sin(-midAngle * RADIAN);
-    return (
-      <text x={x} y={y} fill="white" textAnchor={x > cx ? 'start' : 'end'} dominantBaseline="central" className="text-xs font-semibold">
-        {`${(percent * 100).toFixed(0)}%`}
-      </text>
-    );
-  };
-
   return (
     <div>
-      <ResponsiveContainer width="100%" height={300}>
-        <PieChart>
-          <Pie data={chartData} cx="50%" cy="50%" labelLine={false} label={renderCustomLabel} outerRadius={100} fill="#8884d8" dataKey="value">
-            {chartData.map((entry, index) => (
-              <Cell key={`cell-${index}`} fill={entry.color} />
-            ))}
-          </Pie>
-          <Tooltip content={<CustomTooltip />} />
-        </PieChart>
-      </ResponsiveContainer>
-      <div className="mt-4 grid grid-cols-2 gap-2">
+      <div
+        role="img"
+        aria-label={`Language distribution pie chart: ${summary}`}
+        className="outline-none focus-visible:ring-2 focus-visible:ring-blue-500 rounded-lg"
+        tabIndex={0}
+      >
+        <ResponsiveContainer width="100%" height={300}>
+          <PieChart>
+            <Pie
+              data={chartData}
+              cx="50%"
+              cy="50%"
+              labelLine={false}
+              outerRadius={100}
+              fill="#8884d8"
+              dataKey="value"
+              isAnimationActive={false}
+            >
+              {chartData.map((entry, index) => (
+                <Cell key={`cell-${index}`} fill={entry.color} />
+              ))}
+            </Pie>
+            <Tooltip content={<CustomTooltip />} />
+          </PieChart>
+        </ResponsiveContainer>
+      </div>
+
+      <div className="mt-4 grid grid-cols-2 gap-2" aria-hidden="true">
         {chartData.map((lang, index) => (
           <div key={index} className="flex items-center gap-2">
             <div className="w-3 h-3 rounded-full" style={{ backgroundColor: lang.color }} />
@@ -91,6 +97,33 @@ export function LanguageChart({ data }: Props) {
           </div>
         ))}
       </div>
+
+      <details className="mt-4">
+        <summary className="cursor-pointer text-sm text-blue-600 dark:text-blue-400 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 rounded">
+          Language data table
+        </summary>
+        <div className="mt-2 overflow-x-auto">
+          <table className="min-w-full text-sm text-left">
+            <caption className="sr-only">Bytes and percentage by programming language</caption>
+            <thead>
+              <tr className="border-b border-gray-200 dark:border-gray-700">
+                <th scope="col" className="py-2 pr-4 font-semibold">Language</th>
+                <th scope="col" className="py-2 pr-4 font-semibold">Percentage</th>
+                <th scope="col" className="py-2 font-semibold">Bytes</th>
+              </tr>
+            </thead>
+            <tbody>
+              {data.map((row) => (
+                <tr key={row.language} className="border-b border-gray-100 dark:border-gray-800">
+                  <td className="py-2 pr-4">{row.language}</td>
+                  <td className="py-2 pr-4">{row.percentage.toFixed(2)}%</td>
+                  <td className="py-2">{row.bytes.toLocaleString()}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </details>
     </div>
   );
 }

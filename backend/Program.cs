@@ -1,15 +1,26 @@
+using GitHubInsightsPro.Data;
+using GitHubInsightsPro.Observability;
+using GitHubInsightsPro.Services;
 using Microsoft.AspNetCore.RateLimiting;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Http.Resilience;
 using Octokit;
+using Polly;
+using Polly.CircuitBreaker;
+using Sentry;
 using StackExchange.Redis;
+using System.Diagnostics;
 using System.Text.Json;
 using System.Threading.RateLimiting;
 
 var builder = WebApplication.CreateBuilder(args);
 
+builder.AddObservability();
+
 builder.Services.AddEndpointsApiExplorer();
 builder.Services.AddSwaggerGen();
+builder.Services.AddAppHealthChecks(builder.Configuration);
 
-// Configuración de límite de velocidad para proteger contra abuso
 builder.Services.AddRateLimiter(options =>
 {
     options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
@@ -30,7 +41,6 @@ builder.Services.AddRateLimiter(options =>
             cancellationToken);
     };
 
-    // Límite global: 100 solicitudes por minuto por IP
     options.GlobalLimiter = PartitionedRateLimiter.Create<HttpContext, string>(httpContext =>
     {
         var ip = httpContext.Connection.RemoteIpAddress?.ToString() ?? "unknown";
@@ -45,7 +55,6 @@ builder.Services.AddRateLimiter(options =>
             });
     });
 
-    // Límite estricto: 10 solicitudes por minuto para endpoints de GitHub
     options.AddPolicy("github-api", httpContext =>
     {
         var ip = httpContext.Connection.RemoteIpAddress?.ToString() ?? "unknown";
@@ -62,6 +71,83 @@ builder.Services.AddRateLimiter(options =>
     });
 });
 
+builder.Services.AddSingleton<IConnectionMultiplexer>(sp =>
+{
+    var redisConnection = builder.Configuration.GetConnectionString("Redis") ?? "localhost:6379";
+    return ConnectionMultiplexer.Connect(redisConnection);
+});
+
+builder.Services.AddHttpContextAccessor();
+builder.Services.AddSingleton<GitHubETagStore>();
+builder.Services.AddScoped<IGitHubTokenAccessor, HttpGitHubTokenAccessor>();
+builder.Services.AddSingleton<CardRenderService>();
+
+builder.Services.AddDbContext<InsightsDbContext>(options =>
+{
+    var cs = builder.Configuration.GetConnectionString("Postgres")
+        ?? "Host=localhost;Port=5432;Database=github_insights;Username=insights;Password=insights";
+    options.UseNpgsql(cs);
+});
+
+builder.Services.AddScoped<SnapshotService>();
+builder.Services.AddHostedService<SnapshotBackgroundService>();
+builder.Services.AddHttpClient("github-oauth");
+
+// GraphQL client + Polly resilience (retry/backoff + circuit breaker)
+builder.Services.AddHttpClient<GitHubGraphQLService>()
+    .AddResilienceHandler("github-graphql", pipeline =>
+    {
+        pipeline.AddRetry(new HttpRetryStrategyOptions
+        {
+            MaxRetryAttempts = 3,
+            BackoffType = DelayBackoffType.Exponential,
+            UseJitter = true,
+            Delay = TimeSpan.FromSeconds(1),
+            ShouldHandle = args =>
+            {
+                if (args.Outcome.Exception is HttpRequestException or TimeoutException)
+                    return PredicateResult.True();
+
+                if (args.Outcome.Result is not HttpResponseMessage response)
+                    return PredicateResult.False();
+
+                var code = (int)response.StatusCode;
+                // Transient + secondary rate limits (often 403 without useful headers)
+                if (code is 408 or 429 or 500 or 502 or 503 or 504)
+                    return PredicateResult.True();
+
+                if (code == 403)
+                    return PredicateResult.True();
+
+                return PredicateResult.False();
+            }
+        });
+
+        pipeline.AddCircuitBreaker(new HttpCircuitBreakerStrategyOptions
+        {
+            SamplingDuration = TimeSpan.FromSeconds(60),
+            FailureRatio = 0.5,
+            MinimumThroughput = 5,
+            BreakDuration = TimeSpan.FromSeconds(30),
+            ShouldHandle = args =>
+            {
+                if (args.Outcome.Exception is HttpRequestException or TimeoutException)
+                    return PredicateResult.True();
+
+                if (args.Outcome.Result is not HttpResponseMessage response)
+                    return PredicateResult.False();
+
+                var code = (int)response.StatusCode;
+                return code is >= 500 or 429 or 403
+                    ? PredicateResult.True()
+                    : PredicateResult.False();
+            }
+        });
+
+        pipeline.AddTimeout(TimeSpan.FromSeconds(30));
+    });
+
+// REST (v3) — org members only
 builder.Services.AddSingleton<GitHubClient>(sp =>
 {
     var client = new GitHubClient(new ProductHeaderValue("GitHubInsightsPro"));
@@ -71,26 +157,29 @@ builder.Services.AddSingleton<GitHubClient>(sp =>
     return client;
 });
 
-builder.Services.AddSingleton<IConnectionMultiplexer>(sp =>
-{
-    var redisConnection = builder.Configuration.GetConnectionString("Redis") ?? "localhost:6379";
-    return ConnectionMultiplexer.Connect(redisConnection);
-});
-
+var frontendUrl = builder.Configuration["App:FrontendUrl"] ?? "http://localhost:5173";
 builder.Services.AddCors(options =>
 {
     options.AddDefaultPolicy(policy =>
     {
         policy.WithOrigins(
+            frontendUrl.TrimEnd('/'),
             "http://localhost:5173",
-            "http://localhost:3000",
-            "https://*.vercel.app")
+            "http://localhost:3000")
         .AllowAnyMethod()
-        .AllowAnyHeader();
+        .AllowAnyHeader()
+        .AllowCredentials();
     });
 });
 
 var app = builder.Build();
+
+// Ensure schema exists (dev/docker-friendly; use migrations in larger setups)
+using (var scope = app.Services.CreateScope())
+{
+    var db = scope.ServiceProvider.GetRequiredService<InsightsDbContext>();
+    await db.Database.EnsureCreatedAsync();
+}
 
 if (app.Environment.IsDevelopment())
 {
@@ -100,6 +189,7 @@ if (app.Environment.IsDevelopment())
 
 app.UseCors();
 app.UseRateLimiter();
+app.MapAppHealthChecks();
 
 async Task<T?> GetOrFetchAsync<T>(
     IDatabase cache,
@@ -107,259 +197,457 @@ async Task<T?> GetOrFetchAsync<T>(
     Func<Task<T>> fetchFunc,
     TimeSpan? expiration = null)
 {
-    var cached = await cache.StringGetAsync(cacheKey);
-    if (!cached.IsNullOrEmpty)
-        return JsonSerializer.Deserialize<T>(cached!);
-    var data = await fetchFunc();
-    if (data != null)
-        await cache.StringSetAsync(cacheKey, JsonSerializer.Serialize(data), expiration ?? TimeSpan.FromMinutes(5));
-    return data;
+    using var activity = Telemetry.StartRedis("get_or_fetch", cacheKey);
+    try
+    {
+        using (Telemetry.StartRedis("get", cacheKey))
+        {
+            var cached = await cache.StringGetAsync(cacheKey);
+            if (!cached.IsNullOrEmpty)
+            {
+                activity?.SetTag("cache.hit", true);
+                return JsonSerializer.Deserialize<T>(cached!);
+            }
+        }
+
+        activity?.SetTag("cache.hit", false);
+        var data = await fetchFunc();
+        if (data != null)
+        {
+            using (Telemetry.StartRedis("set", cacheKey))
+            {
+                await cache.StringSetAsync(
+                    cacheKey,
+                    JsonSerializer.Serialize(data),
+                    expiration ?? TimeSpan.FromMinutes(5));
+            }
+        }
+        return data;
+    }
+    catch (Exception ex)
+    {
+        activity?.SetStatus(ActivityStatusCode.Error, ex.Message);
+        throw;
+    }
 }
 
-app.MapGet("/health", () => Results.Ok(new
+async Task<UserInsights?> GetCachedUserInsights(
+    string username,
+    GitHubGraphQLService github,
+    IDatabase cache,
+    SnapshotService? snapshots = null)
 {
-    status = "healthy",
-    timestamp = DateTime.UtcNow,
-    service = "GitHubInsightsPro Backend"
-}));
+    var insights = await GetOrFetchAsync(cache, $"user-gql:{username}",
+        () => github.GetUserInsightsAsync(username),
+        TimeSpan.FromMinutes(10));
+
+    if (insights is not null && snapshots is not null)
+    {
+        try { await snapshots.CaptureUserAsync(insights); }
+        catch { /* non-blocking analytics write */ }
+    }
+
+    return insights;
+}
+
+async Task<OrgInsights?> GetCachedOrgInsights(
+    string org,
+    GitHubGraphQLService github,
+    IDatabase cache,
+    SnapshotService? snapshots = null)
+{
+    var insights = await GetOrFetchAsync(cache, $"org-gql:{org}",
+        () => github.GetOrgInsightsAsync(org),
+        TimeSpan.FromMinutes(10));
+
+    if (insights is not null && snapshots is not null)
+    {
+        try { await snapshots.CaptureOrgAsync(insights); }
+        catch { /* non-blocking analytics write */ }
+    }
+
+    return insights;
+}
+
+static bool IsBrokenCircuit(Exception ex) =>
+    ex is BrokenCircuitException || ex.InnerException is BrokenCircuitException;
+
+static IResult MapGitHubError(Exception ex, string entity, string name)
+{
+    if (ex is GitHubNotFoundException)
+        return Results.NotFound(new { error = $"{entity} '{name}' not found", code = "not_found" });
+
+    if (ex is GitHubRateLimitException rl)
+    {
+        var payload = new
+        {
+            error = "GitHub API rate limit exceeded",
+            code = "rate_limit",
+            resetUnix = rl.ResetUnix,
+            resetAt = rl.ResetAt,
+            secondsUntilReset = rl.SecondsUntilReset,
+            remaining = rl.Remaining,
+            limit = rl.Limit,
+            message = rl.SecondsUntilReset is int s
+                ? $"Rate limit exceeded. Resets in {s} seconds."
+                : "Rate limit exceeded. Try again later or sign in with GitHub for a higher quota."
+        };
+        return Results.Json(payload, statusCode: 429);
+    }
+
+    if (IsBrokenCircuit(ex))
+        return Results.Json(
+            new { error = "GitHub API temporarily unavailable (circuit open). Retry shortly.", code = "circuit_open" },
+            statusCode: 503);
+
+    if (ex is UnauthorizedAccessException u)
+        return Results.Json(new { error = u.Message, code = "unauthorized" }, statusCode: 401);
+
+    if (ex is InvalidOperationException i &&
+        (i.Message.Contains("authentication required", StringComparison.OrdinalIgnoreCase)
+         || i.Message.Contains("GITHUB_TOKEN", StringComparison.OrdinalIgnoreCase)
+         || i.Message.Contains("personal access token", StringComparison.OrdinalIgnoreCase)))
+        return Results.Json(new { error = i.Message, code = "auth_required" }, statusCode: 503);
+
+    // Unexpected errors → Sentry (when DSN configured)
+    SentrySdk.CaptureException(ex);
+    return Results.Problem(detail: ex.Message);
+}
+
+// =============================================================================
+// AUTH (GitHub OAuth — per-user 5,000 req/hour)
+// =============================================================================
+app.MapGet("/api/auth/github", (IConfiguration config) =>
+{
+    var frontend = (config["App:FrontendUrl"] ?? "http://localhost:5173").TrimEnd('/');
+    var clientId = config["GitHub:ClientId"];
+    if (string.IsNullOrWhiteSpace(clientId))
+        return Results.Redirect($"{frontend}/?auth=oauth_not_configured");
+
+    var redirectUri = config["GitHub:RedirectUri"] ?? "http://localhost:5000/api/auth/callback";
+    var scope = "read:user public_repo";
+    var url =
+        "https://github.com/login/oauth/authorize"
+        + $"?client_id={Uri.EscapeDataString(clientId)}"
+        + $"&redirect_uri={Uri.EscapeDataString(redirectUri)}"
+        + $"&scope={Uri.EscapeDataString(scope)}"
+        + "&allow_signup=true";
+    return Results.Redirect(url);
+});
+
+app.MapGet("/api/auth/callback", async (
+    string? code,
+    IConfiguration config,
+    IHttpClientFactory httpFactory) =>
+{
+    var frontend = (config["App:FrontendUrl"] ?? "http://localhost:5173").TrimEnd('/');
+    if (string.IsNullOrWhiteSpace(code))
+        return Results.Redirect($"{frontend}/?auth=error");
+
+    var clientId = config["GitHub:ClientId"];
+    var clientSecret = config["GitHub:ClientSecret"];
+    if (string.IsNullOrWhiteSpace(clientId) || string.IsNullOrWhiteSpace(clientSecret))
+        return Results.Redirect($"{frontend}/?auth=oauth_not_configured");
+
+    var http = httpFactory.CreateClient("github-oauth");
+    using var tokenRequest = new HttpRequestMessage(HttpMethod.Post, "https://github.com/login/oauth/access_token");
+    tokenRequest.Headers.Accept.ParseAdd("application/json");
+    tokenRequest.Content = new FormUrlEncodedContent(new Dictionary<string, string>
+    {
+        ["client_id"] = clientId,
+        ["client_secret"] = clientSecret,
+        ["code"] = code
+    });
+
+    using var tokenResponse = await http.SendAsync(tokenRequest);
+    var tokenJson = await tokenResponse.Content.ReadAsStringAsync();
+    if (!tokenResponse.IsSuccessStatusCode)
+        return Results.Redirect($"{frontend}/?auth=error");
+
+    using var doc = JsonDocument.Parse(tokenJson);
+    if (!doc.RootElement.TryGetProperty("access_token", out var accessTokenEl))
+        return Results.Redirect($"{frontend}/?auth=error");
+
+    var accessToken = accessTokenEl.GetString();
+    if (string.IsNullOrWhiteSpace(accessToken))
+        return Results.Redirect($"{frontend}/?auth=error");
+
+    return Results.Redirect($"{frontend}/auth/callback#token={Uri.EscapeDataString(accessToken)}");
+});
+
+app.MapGet("/api/auth/me", async (IGitHubTokenAccessor tokens, IHttpClientFactory httpFactory) =>
+{
+    var token = tokens.GetUserToken();
+    if (string.IsNullOrWhiteSpace(token))
+        return Results.Json(new { authenticated = false }, statusCode: 401);
+
+    var http = httpFactory.CreateClient("github-oauth");
+    using var req = new HttpRequestMessage(HttpMethod.Get, "https://api.github.com/user");
+    req.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", token);
+    req.Headers.UserAgent.ParseAdd("GitHubInsightsPro");
+    req.Headers.Accept.ParseAdd("application/vnd.github+json");
+
+    using var res = await http.SendAsync(req);
+    if (!res.IsSuccessStatusCode)
+        return Results.Json(new { authenticated = false, error = "Invalid token" }, statusCode: 401);
+
+    var json = await res.Content.ReadAsStringAsync();
+    using var doc = JsonDocument.Parse(json);
+    var root = doc.RootElement;
+    return Results.Ok(new
+    {
+        authenticated = true,
+        login = root.GetProperty("login").GetString(),
+        name = root.TryGetProperty("name", out var n) ? n.GetString() : null,
+        avatarUrl = root.TryGetProperty("avatar_url", out var a) ? a.GetString() : null
+    });
+});
+
+app.MapPost("/api/auth/logout", () =>
+{
+    // Token is stored client-side (localStorage); nothing to clear server-side for SPA flow.
+    return Results.Ok(new { ok = true });
+});
+
+// =============================================================================
+// WIDGETS + OG SHARE CARDS
+// =============================================================================
+app.MapGet("/api/widgets/user/{username}/stats.svg", async (
+    string username,
+    string? theme,
+    GitHubGraphQLService github,
+    IConnectionMultiplexer redis,
+    CardRenderService cards) =>
+{
+    try
+    {
+        var insights = await GetCachedUserInsights(username, github, redis.GetDatabase());
+        if (insights is null)
+            return Results.NotFound(new { error = $"User '{username}' not found" });
+        var svg = cards.RenderStatsWidget(insights, theme ?? "light");
+        return Results.Content(svg, "image/svg+xml; charset=utf-8");
+    }
+    catch (Exception ex) { return MapGitHubError(ex, "User", username); }
+}).RequireRateLimiting("github-api");
+
+app.MapGet("/api/widgets/user/{username}/languages.svg", async (
+    string username,
+    string? theme,
+    GitHubGraphQLService github,
+    IConnectionMultiplexer redis,
+    CardRenderService cards) =>
+{
+    try
+    {
+        var insights = await GetCachedUserInsights(username, github, redis.GetDatabase());
+        if (insights is null)
+            return Results.NotFound(new { error = $"User '{username}' not found" });
+        var svg = cards.RenderLanguagesWidget(insights, theme ?? "light");
+        return Results.Content(svg, "image/svg+xml; charset=utf-8");
+    }
+    catch (Exception ex) { return MapGitHubError(ex, "User", username); }
+}).RequireRateLimiting("github-api");
+
+app.MapGet("/api/og/user/{username}.svg", async (
+    string username,
+    GitHubGraphQLService github,
+    IConnectionMultiplexer redis,
+    CardRenderService cards) =>
+{
+    try
+    {
+        var insights = await GetCachedUserInsights(username, github, redis.GetDatabase());
+        if (insights is null)
+            return Results.NotFound(new { error = $"User '{username}' not found" });
+        var svg = cards.RenderOgCard(insights);
+        return Results.Content(svg, "image/svg+xml; charset=utf-8");
+    }
+    catch (Exception ex) { return MapGitHubError(ex, "User", username); }
+}).RequireRateLimiting("github-api");
+
+// HTML share page with OG/Twitter meta (crawlers) → redirects humans to the SPA
+app.MapGet("/share/user/{username}", (
+    string username,
+    IConfiguration config,
+    CardRenderService cards) =>
+{
+    var frontend = config["App:FrontendUrl"] ?? "http://localhost:5173";
+    var api = config["App:PublicApiUrl"] ?? "http://localhost:5000/api";
+    var html = cards.RenderShareHtml(username, frontend, api);
+    return Results.Content(html, "text/html; charset=utf-8");
+});
 
 // =============================================================================
 // USER ENDPOINTS
 // =============================================================================
-app.MapGet("/api/user/{username}", async (string username, GitHubClient github, IConnectionMultiplexer redis) =>
+app.MapGet("/api/user/{username}", async (
+    string username,
+    GitHubGraphQLService github,
+    IConnectionMultiplexer redis,
+    SnapshotService snapshots) =>
 {
-    var cache = redis.GetDatabase();
-    var cacheKey = $"user:{username}";
     try
     {
-        var stats = await GetOrFetchAsync(cache, cacheKey, async () =>
+        var insights = await GetCachedUserInsights(username, github, redis.GetDatabase(), snapshots);
+        if (insights is null)
+            return Results.NotFound(new { error = $"User '{username}' not found" });
+        return Results.Ok(insights.Profile);
+    }
+    catch (Exception ex) { return MapGitHubError(ex, "User", username); }
+}).RequireRateLimiting("github-api");
+
+app.MapGet("/api/user/{username}/languages", async (
+    string username,
+    GitHubGraphQLService github,
+    IConnectionMultiplexer redis,
+    SnapshotService snapshots) =>
+{
+    try
+    {
+        var insights = await GetCachedUserInsights(username, github, redis.GetDatabase(), snapshots);
+        if (insights is null)
+            return Results.NotFound(new { error = $"User '{username}' not found" });
+        return Results.Ok(insights.Languages);
+    }
+    catch (Exception ex) { return MapGitHubError(ex, "User", username); }
+}).RequireRateLimiting("github-api");
+
+app.MapGet("/api/user/{username}/activity", async (
+    string username,
+    GitHubGraphQLService github,
+    IConnectionMultiplexer redis,
+    SnapshotService snapshots) =>
+{
+    try
+    {
+        var insights = await GetCachedUserInsights(username, github, redis.GetDatabase(), snapshots);
+        if (insights is null)
+            return Results.NotFound(new { error = $"User '{username}' not found" });
+        return Results.Ok(insights.Activity);
+    }
+    catch (Exception ex) { return MapGitHubError(ex, "User", username); }
+}).RequireRateLimiting("github-api");
+
+app.MapGet("/api/user/{username}/stats", async (
+    string username,
+    GitHubGraphQLService github,
+    IConnectionMultiplexer redis,
+    SnapshotService snapshots) =>
+{
+    try
+    {
+        var insights = await GetCachedUserInsights(username, github, redis.GetDatabase(), snapshots);
+        if (insights is null)
+            return Results.NotFound(new { error = $"User '{username}' not found" });
+        return Results.Ok(insights.Stats);
+    }
+    catch (Exception ex) { return MapGitHubError(ex, "User", username); }
+}).RequireRateLimiting("github-api");
+
+app.MapGet("/api/user/{username}/contributions", async (
+    string username,
+    GitHubGraphQLService github,
+    IConnectionMultiplexer redis,
+    SnapshotService snapshots) =>
+{
+    try
+    {
+        var insights = await GetCachedUserInsights(username, github, redis.GetDatabase(), snapshots);
+        if (insights is null)
+            return Results.NotFound(new { error = $"User '{username}' not found" });
+        return Results.Ok(insights.Contributions);
+    }
+    catch (Exception ex) { return MapGitHubError(ex, "User", username); }
+}).RequireRateLimiting("github-api");
+
+app.MapGet("/api/user/{username}/trends", async (
+    string username,
+    SnapshotService snapshots,
+    int days = 90) =>
+{
+    var trends = await snapshots.GetTrendsAsync(username, "user", days);
+    if (trends is null)
+        return Results.Ok(new
         {
-            var user = await github.User.Get(username);
-            var repos = await github.Repository.GetAllForUser(username);
-            return new
-            {
-                Username = user.Login,
-                Name = user.Name,
-                AvatarUrl = user.AvatarUrl,
-                Bio = user.Bio,
-                Company = user.Company,
-                Location = user.Location,
-                Email = user.Email,
-                Blog = user.Blog,
-                PublicRepos = user.PublicRepos,
-                Followers = user.Followers,
-                Following = user.Following,
-                CreatedAt = user.CreatedAt,
-                UpdatedAt = user.UpdatedAt,
-                TotalStars = repos.Sum(r => r.StargazersCount),
-                TotalForks = repos.Sum(r => r.ForksCount),
-                TotalSize = repos.Sum(r => r.Size),
-                Repositories = repos
-                    .OrderByDescending(r => r.StargazersCount)
-                    .Take(20)
-                    .Select(r => new
-                    {
-                        r.Id, r.Name, r.FullName, r.Description,
-                        r.StargazersCount, r.ForksCount, r.Language,
-                        r.Size, r.OpenIssuesCount, r.UpdatedAt, r.CreatedAt,
-                        r.HtmlUrl, r.Homepage, Topics = r.Topics, r.Private, r.Fork
-                    })
-                    .ToList()
-            };
+            login = username,
+            entityType = "user",
+            days,
+            metrics = Array.Empty<object>(),
+            languages = Array.Empty<object>(),
+            message = "No historical snapshots yet. Data accumulates as the profile is viewed or by the background job."
         });
-        return Results.Ok(stats);
-    }
-    catch (NotFoundException) { return Results.NotFound(new { error = $"User '{username}' not found" }); }
-    catch (RateLimitExceededException) { return Results.StatusCode(429); }
-    catch (Exception ex) { return Results.Problem(detail: ex.Message); }
-}).RequireRateLimiting("github-api");
-
-app.MapGet("/api/user/{username}/languages", async (string username, GitHubClient github, IConnectionMultiplexer redis) =>
-{
-    var cache = redis.GetDatabase();
-    var cacheKey = $"languages:{username}";
-    try
-    {
-        var languages = await GetOrFetchAsync(cache, cacheKey, async () =>
-        {
-            var repos = await github.Repository.GetAllForUser(username);
-            var languageBytes = new Dictionary<string, long>();
-            foreach (var repo in repos.Where(r => !r.Fork))
-            {
-                try
-                {
-                    var repoLangs = await github.Repository.GetAllLanguages(repo.Id);
-                    foreach (var lang in repoLangs)
-                    {
-                        if (languageBytes.ContainsKey(lang.Name))
-                            languageBytes[lang.Name] += lang.NumberOfBytes;
-                        else
-                            languageBytes[lang.Name] = lang.NumberOfBytes;
-                    }
-                }
-                catch { }
-            }
-            var total = (double)languageBytes.Values.Sum();
-            if (total == 0) return new List<object>();
-            return languageBytes
-                .Select(l => new { Language = l.Key, Bytes = l.Value, Percentage = Math.Round(l.Value / total * 100, 2) })
-                .OrderByDescending(l => l.Bytes)
-                .ToList<object>();
-        });
-        return Results.Ok(languages);
-    }
-    catch (NotFoundException) { return Results.NotFound(new { error = $"User '{username}' not found" }); }
-    catch (Exception ex) { return Results.Problem(detail: ex.Message); }
-}).RequireRateLimiting("github-api");
-
-app.MapGet("/api/user/{username}/activity", async (string username, GitHubClient github, IConnectionMultiplexer redis) =>
-{
-    var cache = redis.GetDatabase();
-    var cacheKey = $"activity:{username}";
-    try
-    {
-        var activity = await GetOrFetchAsync(cache, cacheKey, async () =>
-        {
-            var events = await github.Activity.Events.GetAllUserPerformed(username);
-            return events
-                .Where(e => e.Type == "PushEvent")
-                .GroupBy(e => e.CreatedAt.Date)
-                .Select(g => new { Date = g.Key.ToString("yyyy-MM-dd"), Count = g.Count() })
-                .OrderBy(x => x.Date)
-                .ToList<object>();
-        }, TimeSpan.FromMinutes(15));
-        return Results.Ok(activity);
-    }
-    catch (Exception ex) { return Results.Problem(detail: ex.Message); }
-}).RequireRateLimiting("github-api");
-
-app.MapGet("/api/user/{username}/stats", async (string username, GitHubClient github, IConnectionMultiplexer redis) =>
-{
-    var cache = redis.GetDatabase();
-    var cacheKey = $"stats:{username}";
-    try
-    {
-        var stats = await GetOrFetchAsync(cache, cacheKey, async () =>
-        {
-            var repos = await github.Repository.GetAllForUser(username);
-            var events = await github.Activity.Events.GetAllUserPerformed(username);
-            var pushEvents = events.Where(e => e.Type == "PushEvent").ToList();
-            var prEvents = events.Where(e => e.Type == "PullRequestEvent").ToList();
-            var issueEvents = events.Where(e => e.Type == "IssuesEvent").ToList();
-
-            var commitDates = pushEvents.Select(e => e.CreatedAt.Date).Distinct().OrderByDescending(d => d).ToList();
-            var currentStreak = 0;
-            var expectedDate = DateTime.UtcNow.Date;
-            foreach (var date in commitDates)
-            {
-                if (date == expectedDate)
-                {
-                    currentStreak++;
-                    expectedDate = expectedDate.AddDays(-1);
-                }
-                else break;
-            }
-
-            return new
-            {
-                TotalCommits = pushEvents.Count,
-                TotalPRs = prEvents.Count,
-                TotalIssues = issueEvents.Count,
-                CurrentStreak = currentStreak,
-                TotalStars = repos.Sum(r => r.StargazersCount),
-                TotalForks = repos.Sum(r => r.ForksCount),
-                MostStarredRepo = repos.OrderByDescending(r => r.StargazersCount).FirstOrDefault()?.Name,
-                LanguagesCount = repos.Select(r => r.Language).Where(l => l != null).Distinct().Count()
-            };
-        });
-        return Results.Ok(stats);
-    }
-    catch (Exception ex) { return Results.Problem(detail: ex.Message); }
-}).RequireRateLimiting("github-api");
+    return Results.Ok(trends);
+});
 
 // =============================================================================
 // ORGANIZATION ENDPOINTS
 // =============================================================================
-app.MapGet("/api/org/{org}", async (string org, GitHubClient github, IConnectionMultiplexer redis) =>
+app.MapGet("/api/org/{org}", async (
+    string org,
+    GitHubGraphQLService github,
+    IConnectionMultiplexer redis,
+    SnapshotService snapshots) =>
 {
-    var cache = redis.GetDatabase();
-    var cacheKey = $"org:{org}";
     try
     {
-        var stats = await GetOrFetchAsync(cache, cacheKey, async () =>
-        {
-            var organization = await github.Organization.Get(org);
-            var repos = await github.Repository.GetAllForOrg(org);
-            return new
-            {
-                Login = organization.Login,
-                Name = organization.Name,
-                AvatarUrl = organization.AvatarUrl,
-                Description = organization.Description,
-                Blog = organization.Blog,
-                Location = organization.Location,
-                Email = organization.Email,
-                PublicRepos = organization.PublicRepos,
-                Followers = organization.Followers,
-                Following = organization.Following,
-                CreatedAt = organization.CreatedAt,
-                HtmlUrl = organization.HtmlUrl,
-                TotalStars = repos.Sum(r => r.StargazersCount),
-                TotalForks = repos.Sum(r => r.ForksCount),
-                TotalOpenIssues = repos.Sum(r => r.OpenIssuesCount),
-                RepoCount = repos.Count,
-                Repositories = repos.OrderByDescending(r => r.StargazersCount).Take(20)
-                    .Select(r => new
-                    {
-                        r.Id, r.Name, r.FullName, r.Description,
-                        r.StargazersCount, r.ForksCount, r.Language,
-                        r.Size, r.OpenIssuesCount, r.UpdatedAt, r.CreatedAt,
-                        r.HtmlUrl, r.Homepage, Topics = r.Topics, r.Private, r.Fork, r.Archived
-                    }).ToList()
-            };
-        }, TimeSpan.FromMinutes(10));
-        return Results.Ok(stats);
+        var insights = await GetCachedOrgInsights(org, github, redis.GetDatabase(), snapshots);
+        if (insights is null)
+            return Results.NotFound(new { error = $"Organization '{org}' not found" });
+        return Results.Ok(insights.Profile);
     }
-    catch (NotFoundException) { return Results.NotFound(new { error = $"Organization '{org}' not found" }); }
-    catch (RateLimitExceededException) { return Results.StatusCode(429); }
-    catch (Exception ex) { return Results.Problem(detail: ex.Message); }
+    catch (Exception ex) { return MapGitHubError(ex, "Organization", org); }
 }).RequireRateLimiting("github-api");
 
-app.MapGet("/api/org/{org}/languages", async (string org, GitHubClient github, IConnectionMultiplexer redis) =>
+app.MapGet("/api/org/{org}/languages", async (
+    string org,
+    GitHubGraphQLService github,
+    IConnectionMultiplexer redis,
+    SnapshotService snapshots) =>
 {
-    var cache = redis.GetDatabase();
-    var cacheKey = $"org-languages:{org}";
     try
     {
-        var languages = await GetOrFetchAsync(cache, cacheKey, async () =>
-        {
-            var repos = await github.Repository.GetAllForOrg(org);
-            var languageBytes = new Dictionary<string, long>();
-            foreach (var repo in repos.Where(r => !r.Fork && !r.Archived))
-            {
-                try
-                {
-                    var repoLangs = await github.Repository.GetAllLanguages(repo.Id);
-                    foreach (var lang in repoLangs)
-                    {
-                        if (languageBytes.ContainsKey(lang.Name)) languageBytes[lang.Name] += lang.NumberOfBytes;
-                        else languageBytes[lang.Name] = lang.NumberOfBytes;
-                    }
-                }
-                catch { }
-            }
-            var total = (double)languageBytes.Values.Sum();
-            if (total == 0) return new List<object>();
-            return languageBytes
-                .Select(l => new { Language = l.Key, Bytes = l.Value, Percentage = Math.Round(l.Value / total * 100, 2) })
-                .OrderByDescending(l => l.Bytes)
-                .ToList<object>();
-        }, TimeSpan.FromMinutes(15));
-        return Results.Ok(languages);
+        var insights = await GetCachedOrgInsights(org, github, redis.GetDatabase(), snapshots);
+        if (insights is null)
+            return Results.NotFound(new { error = $"Organization '{org}' not found" });
+        return Results.Ok(insights.Languages);
     }
-    catch (NotFoundException) { return Results.NotFound(new { error = $"Organization '{org}' not found" }); }
-    catch (Exception ex) { return Results.Problem(detail: ex.Message); }
+    catch (Exception ex) { return MapGitHubError(ex, "Organization", org); }
 }).RequireRateLimiting("github-api");
+
+app.MapGet("/api/org/{org}/stats", async (
+    string org,
+    GitHubGraphQLService github,
+    IConnectionMultiplexer redis,
+    SnapshotService snapshots) =>
+{
+    try
+    {
+        var insights = await GetCachedOrgInsights(org, github, redis.GetDatabase(), snapshots);
+        if (insights is null)
+            return Results.NotFound(new { error = $"Organization '{org}' not found" });
+        return Results.Ok(insights.Stats);
+    }
+    catch (Exception ex) { return MapGitHubError(ex, "Organization", org); }
+}).RequireRateLimiting("github-api");
+
+app.MapGet("/api/org/{org}/trends", async (
+    string org,
+    SnapshotService snapshots,
+    int days = 90) =>
+{
+    var trends = await snapshots.GetTrendsAsync(org, "org", days);
+    if (trends is null)
+        return Results.Ok(new
+        {
+            login = org,
+            entityType = "org",
+            days,
+            metrics = Array.Empty<object>(),
+            languages = Array.Empty<object>(),
+            message = "No historical snapshots yet."
+        });
+    return Results.Ok(trends);
+});
 
 app.MapGet("/api/org/{org}/members", async (string org, GitHubClient github, IConnectionMultiplexer redis) =>
 {
@@ -392,41 +680,6 @@ app.MapGet("/api/org/{org}/members", async (string org, GitHubClient github, ICo
             return detailed;
         }, TimeSpan.FromMinutes(30));
         return Results.Ok(members);
-    }
-    catch (NotFoundException) { return Results.NotFound(new { error = $"Organization '{org}' not found" }); }
-    catch (Exception ex) { return Results.Problem(detail: ex.Message); }
-}).RequireRateLimiting("github-api");
-
-app.MapGet("/api/org/{org}/stats", async (string org, GitHubClient github, IConnectionMultiplexer redis) =>
-{
-    var cache = redis.GetDatabase();
-    var cacheKey = $"org-stats:{org}";
-    try
-    {
-        var stats = await GetOrFetchAsync(cache, cacheKey, async () =>
-        {
-            var repos = await github.Repository.GetAllForOrg(org);
-            var nonForked = repos.Where(r => !r.Fork).ToList();
-            var nonArchived = nonForked.Where(r => !r.Archived).ToList();
-            return new
-            {
-                TotalRepos = repos.Count,
-                ActiveRepos = nonArchived.Count,
-                ArchivedRepos = nonForked.Count - nonArchived.Count,
-                ForkedRepos = repos.Count - nonForked.Count,
-                TotalStars = repos.Sum(r => r.StargazersCount),
-                TotalForks = repos.Sum(r => r.ForksCount),
-                TotalOpenIssues = repos.Sum(r => r.OpenIssuesCount),
-                AvgStarsPerRepo = repos.Any() ? Math.Round(repos.Average(r => r.StargazersCount), 1) : 0,
-                LanguagesCount = repos.Select(r => r.Language).Where(l => l != null).Distinct().Count(),
-                MostStarredRepo = repos.OrderByDescending(r => r.StargazersCount).FirstOrDefault()?.Name,
-                MostForkedRepo = repos.OrderByDescending(r => r.ForksCount).FirstOrDefault()?.Name,
-                MostRecentRepo = repos.OrderByDescending(r => r.UpdatedAt).FirstOrDefault()?.Name,
-                OldestRepo = repos.OrderBy(r => r.CreatedAt).FirstOrDefault()?.Name,
-                ReposCreatedLastYear = repos.Count(r => r.CreatedAt > DateTimeOffset.UtcNow.AddYears(-1))
-            };
-        }, TimeSpan.FromMinutes(10));
-        return Results.Ok(stats);
     }
     catch (NotFoundException) { return Results.NotFound(new { error = $"Organization '{org}' not found" }); }
     catch (Exception ex) { return Results.Problem(detail: ex.Message); }

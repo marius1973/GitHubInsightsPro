@@ -18,20 +18,25 @@ git clone https://github.com/marius1973/GitHubInsightsPro.git
 cd GitHubInsightsPro
 ```
 
-### **Paso 2: Configurar Variables de Entorno (Opcional)**
+### **Paso 2: Configurar Variables de Entorno**
 
 ```bash
 # Crear archivo .env
 echo "GITHUB_TOKEN=tu_token_aqui" > .env
 ```
 
-**Nota:** El token de GitHub es opcional pero recomendado para evitar rate limiting (60 req/hora sin token vs 5000 req/hora con token).
+**Auth:** el backend acepta **OAuth por usuario** (recomendado) y/o un `GITHUB_TOKEN`
+de servidor como fallback. GraphQL requiere al menos una de las dos.
 
-**Cómo obtener un token:**
-1. Ve a GitHub Settings → Developer Settings → Personal Access Tokens
-2. Generate new token (classic)
-3. Selecciona scopes: `public_repo`, `read:user`
-4. Copia el token
+**OAuth App (recomendado):**
+1. GitHub → Settings → Developer settings → OAuth Apps → New
+2. Homepage: `http://localhost:5173`
+3. Callback: `http://localhost:5000/api/auth/callback`
+4. Copia `Client ID` / `Client Secret` a `.env` (`GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET`)
+
+**PAT de servidor (fallback):**
+1. Personal Access Tokens (classic) con `public_repo`, `read:user`
+2. `GITHUB_TOKEN=ghp_...` en `.env`
 
 ### **Paso 3: Levantar el Sistema**
 
@@ -40,7 +45,8 @@ docker-compose up -d
 ```
 
 Esto iniciará:
-- ✅ Redis (cache)
+- ✅ Redis (cache + ETags)
+- ✅ PostgreSQL (snapshots / tendencias)
 - ✅ Backend API (.NET 8)
 - ✅ Frontend (React)
 
@@ -62,13 +68,20 @@ Swagger UI: http://localhost:5000/swagger
 # 1. Ir a carpeta backend
 cd backend
 
-# 2. Instalar Redis (con Docker)
+# 2. Instalar Redis + PostgreSQL (con Docker)
 docker run -d --name redis -p 6379:6379 redis:7-alpine
+docker run -d --name postgres -p 5432:5432 \
+  -e POSTGRES_USER=insights \
+  -e POSTGRES_PASSWORD=insights \
+  -e POSTGRES_DB=github_insights \
+  postgres:16-alpine
 
-# 3. Restaurar dependencias
+# 3. Configurar token (appsettings.Development.json o env)
+# GitHub__Token=ghp_...
+# ConnectionStrings__Postgres=Host=localhost;Port=5432;Database=github_insights;Username=insights;Password=insights
+
+# 4. Restaurar dependencias y ejecutar
 dotnet restore
-
-# 4. Ejecutar
 dotnet run
 
 # Backend disponible en http://localhost:5000
@@ -97,18 +110,23 @@ npm run dev
 
 ## 🧪 VERIFICAR INSTALACIÓN
 
-### **1. Health Check del Backend**
+### **1. Health Checks del Backend**
 
 ```bash
-curl http://localhost:5000/health
+curl http://localhost:5000/health/live    # liveness
+curl http://localhost:5000/health/ready   # postgres + redis
+curl http://localhost:5000/health         # detalle
 ```
 
-Respuesta esperada:
+Respuesta lista (`/health/ready`):
 ```json
 {
-  "status": "healthy",
-  "timestamp": "2026-05-05T...",
-  "service": "GitHubInsightsPro Backend"
+  "status": "Healthy",
+  "totalDurationMs": 12.3,
+  "entries": {
+    "postgres": { "status": "Healthy", "durationMs": 5.1 },
+    "redis": { "status": "Healthy", "durationMs": 1.2 }
+  }
 }
 ```
 
@@ -147,7 +165,7 @@ Abre http://localhost:5173 en tu navegador y busca tu usuario de GitHub.
     "Redis": "localhost:6379"
   },
   "GitHub": {
-    "Token": ""  // Agregar tu token aquí
+    "Token": ""  // Requerido para GraphQL API v4
   }
 }
 ```

@@ -1,13 +1,23 @@
-import { forwardRef } from 'react';
+import { useEffect, RefObject, Suspense, lazy } from 'react';
+import { useOutletContext, useParams } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
-import axios from 'axios';
+import { api, getApiError } from '../api/client';
 import { OrgOverviewCard } from './OrgOverviewCard';
-import { LanguageChart } from './LanguageChart';
-import { RepoCard } from './RepoCard';
 import { StatsCard } from './StatsCard';
-import { MembersList } from './MembersList';
+import { ApiErrorState } from './ApiErrorState';
+import { useAuth } from '../hooks/useAuth';
+import { LazyLanguageChart, LazyTrendsChart } from './lazyCharts';
+import { VirtualizedRepoList } from './VirtualizedRepoList';
+import {
+  OverviewSkeleton,
+  RepoListSkeleton,
+  StatsRowSkeleton,
+  WidgetSkeleton,
+} from './skeletons';
 
-const API_BASE = (import.meta.env.VITE_API_URL as string) || 'http://localhost:5000/api';
+const MembersListLazy = lazy(() =>
+  import('./MembersList').then((m) => ({ default: m.MembersList }))
+);
 
 interface OrgData {
   login: string;
@@ -49,118 +59,140 @@ interface OrgStats {
   reposCreatedLastYear: number;
 }
 
-interface Props {
-  orgName: string;
+interface OutletCtx {
+  exportRef: RefObject<HTMLDivElement>;
 }
 
-export const OrgDashboard = forwardRef<HTMLDivElement, Props>(({ orgName }, ref) => {
-  const { data: orgData, isLoading, error } = useQuery({
+export function OrgDashboard() {
+  const { org: orgName = '' } = useParams();
+  const { exportRef } = useOutletContext<OutletCtx>();
+  const { login } = useAuth();
+
+  useEffect(() => {
+    document.title = orgName ? `${orgName} · GitHub Insights Pro` : 'GitHub Insights Pro';
+  }, [orgName]);
+
+  const orgQuery = useQuery({
     queryKey: ['org', orgName],
-    queryFn: () => axios.get<OrgData>(`${API_BASE}/org/${orgName}`).then((r) => r.data),
+    queryFn: () => api.get<OrgData>(`/org/${orgName}`).then((r) => r.data),
     enabled: !!orgName,
     retry: 1,
   });
 
-  const { data: languageData } = useQuery({
+  const ready = !!orgName && !orgQuery.isError;
+
+  const languagesQuery = useQuery({
     queryKey: ['org-languages', orgName],
-    queryFn: () => axios.get(`${API_BASE}/org/${orgName}/languages`).then((r) => r.data),
-    enabled: !!orgName,
+    queryFn: () => api.get(`/org/${orgName}/languages`).then((r) => r.data),
+    enabled: ready && orgQuery.isSuccess,
   });
 
-  const { data: statsData } = useQuery<OrgStats>({
+  const statsQuery = useQuery<OrgStats>({
     queryKey: ['org-stats', orgName],
-    queryFn: () => axios.get(`${API_BASE}/org/${orgName}/stats`).then((r) => r.data),
-    enabled: !!orgName,
+    queryFn: () => api.get(`/org/${orgName}/stats`).then((r) => r.data),
+    enabled: ready && orgQuery.isSuccess,
   });
 
-  const { data: members } = useQuery({
+  const membersQuery = useQuery({
     queryKey: ['org-members', orgName],
-    queryFn: () => axios.get(`${API_BASE}/org/${orgName}/members`).then((r) => r.data),
-    enabled: !!orgName,
+    queryFn: () => api.get(`/org/${orgName}/members`).then((r) => r.data),
+    enabled: ready && orgQuery.isSuccess,
   });
 
-  if (isLoading) {
+  const trendsQuery = useQuery({
+    queryKey: ['org-trends', orgName],
+    queryFn: () => api.get(`/org/${orgName}/trends?days=90`).then((r) => r.data),
+    enabled: ready && orgQuery.isSuccess,
+  });
+
+  if (orgQuery.error && !orgQuery.data) {
+    const { status, body } = getApiError(orgQuery.error);
     return (
-      <div className="flex items-center justify-center min-h-[400px]">
-        <div className="text-center">
-          <div className="animate-spin rounded-full h-16 w-16 border-b-4 border-emerald-600 mx-auto mb-4" />
-          <p className="text-gray-600 dark:text-gray-400 font-medium">Loading organization data…</p>
-        </div>
-      </div>
+      <ApiErrorState
+        status={status}
+        body={body}
+        entityLabel="Organization"
+        entityName={orgName}
+        onRetry={() => void orgQuery.refetch()}
+        onSignIn={login}
+      />
     );
   }
 
-  if (error || !orgData) {
-    return (
-      <div className="bg-white dark:bg-gray-800 p-8 rounded-lg shadow max-w-md mx-auto text-center">
-        <h2 className="text-xl font-bold text-gray-800 dark:text-gray-100 mb-2">Organization not found</h2>
-        <p className="text-gray-600 dark:text-gray-400">"{orgName}" does not exist or is private.</p>
-      </div>
-    );
-  }
+  const orgData = orgQuery.data;
 
   return (
-    <div ref={ref} className="space-y-6 animate-fadeIn">
-      <OrgOverviewCard org={orgData} />
-
-      {statsData && (
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-          <StatsCard title="Active Repos" value={statsData.activeRepos} icon="archive" color="green" />
-          <StatsCard title="Total Stars" value={statsData.totalStars.toLocaleString()} icon="star" color="orange" />
-          <StatsCard title="Open Issues" value={statsData.totalOpenIssues.toLocaleString()} icon="bug" color="red" />
-          <StatsCard title="Languages" value={statsData.languagesCount} icon="code-branch" color="purple" />
-        </div>
+    <div ref={exportRef} className="space-y-6 animate-fadeIn">
+      {orgQuery.isLoading || !orgData ? (
+        <OverviewSkeleton />
+      ) : (
+        <OrgOverviewCard org={orgData} />
       )}
 
-      {statsData && (
-        <div className="bg-white dark:bg-gray-800 p-6 rounded-xl shadow-lg border border-gray-100 dark:border-gray-700">
-          <h2 className="text-xl font-bold text-gray-800 dark:text-gray-100 mb-4 flex items-center gap-2">
-            <span className="text-2xl">📊</span> Organization Insights
-          </h2>
-          <div className="grid grid-cols-2 md:grid-cols-4 gap-4 text-sm">
-            <InsightItem label="Avg ⭐ per repo" value={statsData.avgStarsPerRepo.toString()} />
-            <InsightItem label="Archived repos" value={statsData.archivedRepos.toString()} />
-            <InsightItem label="Repos created last year" value={statsData.reposCreatedLastYear.toString()} />
-            <InsightItem label="Most starred" value={statsData.mostStarredRepo || '—'} />
+      {statsQuery.isLoading ? (
+        <StatsRowSkeleton />
+      ) : statsQuery.data ? (
+        <>
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+            <StatsCard title="Active Repos" value={statsQuery.data.activeRepos} icon="archive" color="green" />
+            <StatsCard title="Total Stars" value={statsQuery.data.totalStars.toLocaleString()} icon="star" color="orange" />
+            <StatsCard title="Open Issues" value={statsQuery.data.totalOpenIssues.toLocaleString()} icon="bug" color="red" />
+            <StatsCard title="Languages" value={statsQuery.data.languagesCount} icon="code-branch" color="purple" />
           </div>
+          <div className="bg-white dark:bg-gray-800 p-6 rounded-xl shadow-lg border border-gray-100 dark:border-gray-700">
+            <h2 className="text-xl font-bold text-gray-800 dark:text-gray-100 mb-4">Organization Insights</h2>
+            <div className="grid grid-cols-2 md:grid-cols-4 gap-4 text-sm">
+              <InsightItem label="Avg stars per repo" value={statsQuery.data.avgStarsPerRepo.toString()} />
+              <InsightItem label="Archived repos" value={statsQuery.data.archivedRepos.toString()} />
+              <InsightItem label="Repos created last year" value={statsQuery.data.reposCreatedLastYear.toString()} />
+              <InsightItem label="Most starred" value={statsQuery.data.mostStarredRepo || '—'} />
+            </div>
+          </div>
+        </>
+      ) : null}
+
+      {trendsQuery.isLoading ? (
+        <WidgetSkeleton title="Historical Trends" height="h-64" />
+      ) : trendsQuery.data ? (
+        <div className="bg-white dark:bg-gray-800 p-6 rounded-xl shadow-lg border border-gray-100 dark:border-gray-700">
+          <h2 className="text-xl font-bold text-gray-800 dark:text-gray-100 mb-4">Historical Trends</h2>
+          <LazyTrendsChart data={trendsQuery.data} />
         </div>
-      )}
+      ) : null}
 
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-        {languageData && languageData.length > 0 && (
+        {languagesQuery.isLoading ? (
+          <WidgetSkeleton title="Languages across all repos" height="h-[300px]" />
+        ) : languagesQuery.data && languagesQuery.data.length > 0 ? (
           <div className="bg-white dark:bg-gray-800 p-6 rounded-xl shadow-lg border border-gray-100 dark:border-gray-700">
-            <h2 className="text-xl font-bold text-gray-800 dark:text-gray-100 mb-4 flex items-center gap-2">
-              <span className="text-2xl">🎨</span> Languages across all repos
-            </h2>
-            <LanguageChart data={languageData} />
+            <h2 className="text-xl font-bold text-gray-800 dark:text-gray-100 mb-4">Languages across all repos</h2>
+            <LazyLanguageChart data={languagesQuery.data} />
           </div>
-        )}
+        ) : null}
 
-        {members && members.length > 0 && (
+        {membersQuery.isLoading ? (
+          <WidgetSkeleton title="Top public members" height="h-48" />
+        ) : membersQuery.data && membersQuery.data.length > 0 ? (
           <div className="bg-white dark:bg-gray-800 p-6 rounded-xl shadow-lg border border-gray-100 dark:border-gray-700">
-            <h2 className="text-xl font-bold text-gray-800 dark:text-gray-100 mb-4 flex items-center gap-2">
-              <span className="text-2xl">👥</span> Top public members
-            </h2>
-            <MembersList members={members} />
+            <h2 className="text-xl font-bold text-gray-800 dark:text-gray-100 mb-4">Top public members</h2>
+            <Suspense fallback={<WidgetSkeleton height="h-40" />}>
+              <MembersListLazy members={membersQuery.data} />
+            </Suspense>
           </div>
-        )}
+        ) : null}
       </div>
 
-      <div className="bg-white dark:bg-gray-800 p-6 rounded-xl shadow-lg border border-gray-100 dark:border-gray-700">
-        <h2 className="text-xl font-bold text-gray-800 dark:text-gray-100 mb-6 flex items-center gap-2">
-          <span className="text-2xl">⭐</span> Top repositories
-        </h2>
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-          {orgData.repositories.slice(0, 6).map((repo) => (
-            <RepoCard key={repo.id} repo={repo} />
-          ))}
+      {orgQuery.isLoading || !orgData ? (
+        <RepoListSkeleton />
+      ) : (
+        <div className="bg-white dark:bg-gray-800 p-6 rounded-xl shadow-lg border border-gray-100 dark:border-gray-700">
+          <h2 className="text-xl font-bold text-gray-800 dark:text-gray-100 mb-6">Repositories</h2>
+          <VirtualizedRepoList repos={orgData.repositories} />
         </div>
-      </div>
+      )}
     </div>
   );
-});
-
-OrgDashboard.displayName = 'OrgDashboard';
+}
 
 function InsightItem({ label, value }: { label: string; value: string }) {
   return (

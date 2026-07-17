@@ -1,6 +1,17 @@
 /// <reference types="vite/client" />
 /// <reference types="vite-plugin-pwa/client" />
 
+interface ImportMetaEnv {
+  readonly VITE_API_URL?: string;
+  readonly VITE_SENTRY_DSN?: string;
+  readonly VITE_SENTRY_TRACES_SAMPLE_RATE?: string;
+  readonly VITE_APP_VERSION?: string;
+}
+
+interface ImportMeta {
+  readonly env: ImportMetaEnv;
+}
+
 // Fallbacks in case the upstream type packages aren't installed yet.
 // Once `npm install` finishes, the proper d.ts files in node_modules take over.
 declare module 'virtual:pwa-register' {

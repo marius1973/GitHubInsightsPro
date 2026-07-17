@@ -102,11 +102,26 @@ export default defineConfig({
   build: {
     outDir: 'dist',
     sourcemap: false,
+    // Target modern browsers → smaller bundles (helps <500KB initial)
+    target: 'es2020',
+    cssCodeSplit: true,
     rollupOptions: {
       output: {
-        manualChunks: {
-          'pdf-vendor': ['jspdf', 'html2canvas'],
-          'chart-vendor': ['recharts'],
+        manualChunks(id) {
+          if (id.includes('node_modules')) {
+            if (id.includes('recharts') || id.includes('d3-') || id.includes('victory-vendor')) {
+              return 'chart-vendor';
+            }
+            if (id.includes('jspdf') || id.includes('html2canvas')) {
+              return 'pdf-vendor';
+            }
+            if (id.includes('@tanstack/react-virtual')) {
+              return 'virtual-vendor';
+            }
+            if (id.includes('react-dom') || id.includes('react-router') || id.includes('/react/')) {
+              return 'react-vendor';
+            }
+          }
         },
       },
     },

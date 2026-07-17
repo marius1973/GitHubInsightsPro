@@ -28,18 +28,28 @@ Dashboard interactivo y moderno para visualizar métricas detalladas de perfiles
 - Gradientes y animaciones suaves
 
 ### ⚡ **Performance Optimizado**
-- Cache con Redis (5 minutos)
+- Cache con Redis + conditional requests (ETags → 304)
+- Polly: retry con backoff exponencial y circuit breaker
+- Code-splitting: Recharts / dashboards lazy (meta initial <500KB)
+- Lista de repos virtualizada (`@tanstack/react-virtual`)
+- Skeleton loaders por widget (React Query `isLoading`)
 - Rate limiting inteligente
-- Lazy loading de componentes
-- Optimistic UI updates
-- Error boundaries
+- Snapshots históricos en PostgreSQL (tendencias)
+
+### 🔗 **Viral / adopción**
+- URLs compartibles (`/user/torvalds`) con historial del navegador
+- Cards OG (`/share/user/{user}` + `/api/og/user/{user}.svg`)
+- Widgets README estilo github-readme-stats (`/api/widgets/user/{user}/stats.svg`)
+- OAuth de GitHub (5,000 req/h por usuario)
+- Estados edge: 404, sin repos, rate limit con countdown (`X-RateLimit-Reset`)
+- Accesibilidad: tablas de datos, ARIA labels, skip-link, foco por teclado
 
 ### 🎯 **User Experience**
-- Búsqueda instantánea de usuarios
+- Búsqueda instantánea de usuarios y organizaciones
 - Responsive design (móvil, tablet, desktop)
-- Dark mode (próximamente)
-- Exportar estadísticas a PDF
-- Compartir en redes sociales
+- Dark mode
+- Exportar dashboard a PDF
+- Panel Share & embed (links, OG, widgets README)
 
 ---
 
@@ -57,20 +67,18 @@ Dashboard interactivo y moderno para visualizar métricas detalladas de perfiles
                   ▼
 ┌─────────────────────────────────────────────────┐
 │       BACKEND (.NET 8 Minimal APIs)             │
-│  ├─ Octokit.NET (GitHub API client)            │
-│  ├─ Redis para caching                         │
-│  ├─ Rate limiting                               │
-│  └─ CORS configurado                            │
-└─────────────────┬───────────────────────────────┘
-                  │
-                  ▼
-┌─────────────────────────────────────────────────┐
-│            GitHub REST API v3                   │
-│  ├─ User data                                   │
-│  ├─ Repository info                             │
-│  ├─ Languages statistics                        │
-│  └─ Activity events                             │
-└─────────────────────────────────────────────────┘
+│  ├─ GraphQL client + ETags (If-None-Match)     │
+│  ├─ Polly (retry/backoff + circuit breaker)    │
+│  ├─ Redis (cache + ETag bodies)                │
+│  ├─ PostgreSQL (snapshots históricos)          │
+│  └─ Background job de snapshots                │
+└─────────┬───────────────────────┬───────────────┘
+          │                       │
+          ▼                       ▼
+┌─────────────────────┐  ┌────────────────────────┐
+│ GitHub GraphQL v4   │  │ PostgreSQL             │
+│ + conditional 304   │  │ followers/stars/langs  │
+└─────────────────────┘  └────────────────────────┘
 ```
 
 ---
@@ -79,24 +87,30 @@ Dashboard interactivo y moderno para visualizar métricas detalladas de perfiles
 
 ### **Backend**
 - **.NET 8** - Minimal APIs para endpoints ligeros
-- **Octokit.NET** - Cliente oficial de GitHub API
-- **StackExchange.Redis** - Cache de alto rendimiento
-- **Serilog** - Logging estructurado
+- **GitHub GraphQL API v4** - Perfil, repos, lenguajes, stars y calendario de contribuciones
+- **ETags / If-None-Match** - Revalidación sin gastar rate limit (304)
+- **Polly** (`Microsoft.Extensions.Http.Resilience`) - retries + circuit breaker
+- **EF Core + PostgreSQL** - snapshots diarios y tendencias
+- **Sentry.AspNetCore** - errores de producción
+- **OpenTelemetry** - trazas ASP.NET / HttpClient / Redis / GitHub
+- **Octokit.NET** - REST solo para members de organización
+- **StackExchange.Redis** - Cache de respuestas + store de ETags
 
 ### **Frontend**
 - **React 18** - UI library
 - **TypeScript** - Type safety
 - **Vite** - Build tool ultrarrápido
 - **TailwindCSS** - Utility-first CSS
-- **Recharts** - Gráficos responsivos
+- **Recharts** - Gráficos responsivos (lazy)
 - **React Query** - Data fetching y caching
 - **Axios** - HTTP client
-- **Framer Motion** - Animaciones fluidas
+- **Sentry React** - ErrorBoundary + API 5xx
 
 ### **Infrastructure**
-- **Docker** - Containerización
-- **Redis** - In-memory cache
-- **GitHub Actions** - CI/CD
+- **Docker Compose** - backend, frontend, Redis, PostgreSQL + healthchecks
+- **Redis** - In-memory cache + ETags
+- **PostgreSQL 16** - Persistencia histórica
+- **Dependabot** + **CodeQL** + CI (GitHub Actions)
 
 ---
 
@@ -179,7 +193,7 @@ Distribución de lenguajes de programación
 ```
 
 ### **GET /api/user/{username}/activity**
-Actividad de commits reciente
+Contribuciones diarias del último año (`contributionsCollection`)
 
 **Response:**
 ```json
@@ -190,8 +204,72 @@ Actividad de commits reciente
 ]
 ```
 
+### **GET /api/user/{username}/contributions**
+Calendario completo para el heatmap (último año)
+
+**Response:**
+```json
+{
+  "totalContributions": 842,
+  "days": [
+    { "date": "2025-07-16", "count": 2, "color": "#40c463", "weekday": 3 }
+  ]
+}
+```
+
 ### **GET /api/user/{username}/stats**
-Estadísticas generales y métricas
+Estadísticas generales (commits, PRs, issues y streak desde GraphQL)
+
+### **GET /api/user/{username}/trends?days=90**
+Serie temporal desde PostgreSQL (followers, stars, forks, lenguajes)
+
+### **Widgets & share**
+```text
+GET /api/widgets/user/{username}/stats.svg?theme=light|dark
+GET /api/widgets/user/{username}/languages.svg?theme=dark
+GET /api/og/user/{username}.svg
+GET /share/user/{username}          # HTML con meta OG → redirect al SPA
+GET /api/auth/github                # OAuth login
+GET /api/auth/callback
+GET /api/auth/me
+```
+
+### **Health (Docker / K8s)**
+```text
+GET /health/live     # proceso up (siempre 200 si el proceso responde)
+GET /health/ready    # postgres + redis (503 si alguno falla)
+GET /health          # detalle JSON de todos los checks
+```
+
+### **Observabilidad**
+| Señal | Herramienta | Config |
+|-------|-------------|--------|
+| Errores FE | Sentry React | `VITE_SENTRY_DSN` / `SENTRY_DSN_FRONTEND` |
+| Errores BE | Sentry.AspNetCore | `Sentry__Dsn` / `SENTRY_DSN_BACKEND` |
+| Trazas | OpenTelemetry → OTLP | `OTEL_EXPORTER_OTLP_ENDPOINT` |
+
+Spans custom: `github.graphql` (duration, rate-limit, etag), `redis.get_or_fetch` (cache hit/miss).
+
+README embed:
+```md
+![stats](https://YOUR_API/api/widgets/user/USERNAME/stats.svg)
+![langs](https://YOUR_API/api/widgets/user/USERNAME/languages.svg?theme=dark)
+```
+
+```json
+{
+  "login": "octocat",
+  "metrics": [
+    { "capturedAt": "2026-07-01T12:00:00Z", "followers": 100, "totalStars": 240 }
+  ],
+  "languages": [
+    { "capturedAt": "2026-07-01T12:00:00Z", "languages": [{ "language": "TypeScript", "percentage": 42 }] }
+  ]
+}
+```
+
+> **Nota:** Los endpoints de usuario/org (excepto `/members`) usan GraphQL v4.
+> Requieren `GITHUB_TOKEN`. ETags + Redis reducen consumo de rate limit; Polly mitiga degradaciones.
 
 ---
 
@@ -215,6 +293,9 @@ Card individual para cada repositorio
 ### **ContributionHeatmap.tsx**
 Heatmap de contribuciones estilo GitHub
 
+### **TrendsChart.tsx**
+Tendencias históricas (followers, stars, evolución de lenguajes)
+
 ---
 
 ## 🔧 Configuración
@@ -234,14 +315,14 @@ RATE_LIMIT_REQUESTS=60
 VITE_API_URL=http://localhost:5000/api
 ```
 
-### **GitHub Personal Access Token (Opcional)**
+### **GitHub Personal Access Token (requerido para GraphQL)**
 
-Para evitar rate limiting (60 req/hora sin auth vs 5000 req/hora con auth):
+La API GraphQL v4 requiere autenticación. Con token: 5000 puntos/hora de rate limit.
 
 1. Ve a GitHub Settings → Developer Settings → Personal Access Tokens
 2. Generate new token (classic)
-3. Selecciona scopes: `public_repo`, `read:user`
-4. Copia el token y agrégalo en backend/.env
+3. Selecciona scopes: `public_repo`, `read:user` (o fine-grained con lectura de perfiles públicos)
+4. Copia el token y agrégalo en `.env` como `GITHUB_TOKEN`
 
 ---
 
@@ -332,24 +413,24 @@ docker push registry/github-insights-backend
 ## 🛣️ Roadmap
 
 ### **v1.0 (Actual)**
-- ✅ Dashboard básico
-- ✅ Estadísticas de usuario
-- ✅ Gráficos de lenguajes
-- ✅ Lista de repositorios
+- ✅ Dashboard de usuario y organización
+- ✅ Estadísticas, lenguajes y lista de repositorios
+- ✅ Contribution heatmap + actividad (GraphQL `contributionsCollection`)
+- ✅ Dark mode y export a PDF
+- ✅ GitHub GraphQL API v4, ETags, Polly, snapshots/tendencias
+- ✅ URLs compartibles, widgets README, OG cards, OAuth, a11y
+- ✅ Sentry (FE+BE), OpenTelemetry, healthchecks, Dependabot, CodeQL
 
-### **v1.1 (Próximo mes)**
+### **v1.1 (Próximo)**
 - [ ] Comparación de usuarios
-- [ ] Export a PDF
-- [ ] Dark mode
-- [ ] Gráfico de contribution heatmap
+- [ ] OG raster PNG (hoy SVG 1200×630)
 - [ ] Filtros avanzados
 
 ### **v2.0 (Futuro)**
-- [ ] Análisis de organizaciones
 - [ ] Trending repositories
 - [ ] Network graph de colaboradores
 - [ ] AI insights (predicciones)
-- [ ] GitHub Actions integration
+- [ ] Integración más profunda con GitHub Actions
 
 ---
 
