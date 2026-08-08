@@ -15,6 +15,13 @@ using System.Threading.RateLimiting;
 
 var builder = WebApplication.CreateBuilder(args);
 
+// Normalize cloud URIs (Neon postgresql://, Render redis://) before DI/health use them
+builder.Configuration["ConnectionStrings:Postgres"] = NormalizePostgresConnection(
+    builder.Configuration.GetConnectionString("Postgres")
+    ?? "Host=localhost;Port=5432;Database=github_insights;Username=insights;Password=insights");
+builder.Configuration["ConnectionStrings:Redis"] = NormalizeRedisConnection(
+    builder.Configuration.GetConnectionString("Redis") ?? "localhost:6379");
+
 builder.AddObservability();
 
 builder.Services.AddEndpointsApiExplorer();
@@ -72,11 +79,7 @@ builder.Services.AddRateLimiter(options =>
 });
 
 builder.Services.AddSingleton<IConnectionMultiplexer>(sp =>
-{
-    var redisConnection = NormalizeRedisConnection(
-        builder.Configuration.GetConnectionString("Redis") ?? "localhost:6379");
-    return ConnectionMultiplexer.Connect(redisConnection);
-});
+    ConnectionMultiplexer.Connect(builder.Configuration.GetConnectionString("Redis")!));
 
 builder.Services.AddHttpContextAccessor();
 builder.Services.AddSingleton<GitHubETagStore>();
@@ -84,11 +87,7 @@ builder.Services.AddScoped<IGitHubTokenAccessor, HttpGitHubTokenAccessor>();
 builder.Services.AddSingleton<CardRenderService>();
 
 builder.Services.AddDbContext<InsightsDbContext>(options =>
-{
-    var cs = builder.Configuration.GetConnectionString("Postgres")
-        ?? "Host=localhost;Port=5432;Database=github_insights;Username=insights;Password=insights";
-    options.UseNpgsql(cs);
-});
+    options.UseNpgsql(builder.Configuration.GetConnectionString("Postgres")));
 
 builder.Services.AddScoped<SnapshotService>();
 builder.Services.AddHostedService<SnapshotBackgroundService>();
@@ -268,6 +267,43 @@ async Task<OrgInsights?> GetCachedOrgInsights(
     }
 
     return insights;
+}
+
+// Neon/URI → Host=…; Npgsql keyword form (URI often breaks EnsureCreated / env truncation)
+static string NormalizePostgresConnection(string connection)
+{
+    if (!connection.StartsWith("postgres://", StringComparison.OrdinalIgnoreCase) &&
+        !connection.StartsWith("postgresql://", StringComparison.OrdinalIgnoreCase))
+        return connection;
+
+    var uri = new Uri(connection);
+    var userInfo = uri.UserInfo.Split(':', 2);
+    var user = Uri.UnescapeDataString(userInfo[0]);
+    var password = userInfo.Length > 1 ? Uri.UnescapeDataString(userInfo[1]) : "";
+    var database = uri.AbsolutePath.Trim('/').Split('?')[0];
+    if (string.IsNullOrEmpty(database))
+        database = "neondb";
+
+    var sslMode = "Require";
+    foreach (var part in uri.Query.TrimStart('?').Split('&', StringSplitOptions.RemoveEmptyEntries))
+    {
+        var kv = part.Split('=', 2);
+        if (kv.Length >= 1 && kv[0].Equals("sslmode", StringComparison.OrdinalIgnoreCase))
+        {
+            var v = kv.Length > 1 ? kv[1] : "require";
+            sslMode = v.ToLowerInvariant() switch
+            {
+                "disable" => "Disable",
+                "prefer" => "Prefer",
+                "verify-ca" => "VerifyCA",
+                "verify-full" => "VerifyFull",
+                _ => "Require"
+            };
+        }
+    }
+
+    var port = uri.IsDefaultPort ? 5432 : uri.Port;
+    return $"Host={uri.Host};Port={port};Database={database};Username={user};Password={password};SSL Mode={sslMode};Trust Server Certificate=true";
 }
 
 // Render Key Value → redis://…; StackExchange.Redis wants host:port,password=…
