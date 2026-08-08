@@ -4,7 +4,6 @@ using GitHubInsightsPro.Services;
 using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Infrastructure;
-using Microsoft.EntityFrameworkCore.Storage;
 using Microsoft.Extensions.Http.Resilience;
 using Npgsql;
 using Octokit;
@@ -188,7 +187,7 @@ using (var scope = app.Services.CreateScope())
     }
     catch
     {
-        var creator = db.Database.GetService<IRelationalDatabaseCreator>();
+        var creator = db.Database.GetService<Microsoft.EntityFrameworkCore.Storage.IRelationalDatabaseCreator>();
         await creator.CreateTablesAsync();
     }
 }
@@ -322,18 +321,14 @@ static string NormalizePostgresConnection(string connection)
             Database = database,
             Username = user,
             Password = password,
-            SslMode = sslMode,
-            TrustServerCertificate = true
+            SslMode = sslMode
         }.ConnectionString;
     }
 
     // Keyword form from Neon/.NET — rebuild so values are escaped; strip accidental junk
     try
     {
-        var b = new NpgsqlConnectionStringBuilder(connection)
-        {
-            TrustServerCertificate = true
-        };
+        var b = new NpgsqlConnectionStringBuilder(connection);
         if (b.SslMode == SslMode.Disable)
             b.SslMode = SslMode.Require;
         return b.ConnectionString;
