@@ -3,6 +3,8 @@ using GitHubInsightsPro.Observability;
 using GitHubInsightsPro.Services;
 using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Infrastructure;
+using Microsoft.EntityFrameworkCore.Storage;
 using Microsoft.Extensions.Http.Resilience;
 using Npgsql;
 using Octokit;
@@ -175,11 +177,20 @@ builder.Services.AddCors(options =>
 
 var app = builder.Build();
 
-// Ensure schema exists (dev/docker-friendly; use migrations in larger setups)
+// Ensure schema exists (Neon pooler often skips EnsureCreated DDL — create tables if missing)
 using (var scope = app.Services.CreateScope())
 {
     var db = scope.ServiceProvider.GetRequiredService<InsightsDbContext>();
     await db.Database.EnsureCreatedAsync();
+    try
+    {
+        _ = await db.TrackedProfiles.AsNoTracking().Take(1).ToListAsync();
+    }
+    catch
+    {
+        var creator = db.Database.GetService<IRelationalDatabaseCreator>();
+        await creator.CreateTablesAsync();
+    }
 }
 
 if (app.Environment.IsDevelopment())
