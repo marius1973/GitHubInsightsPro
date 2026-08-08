@@ -4,6 +4,7 @@ using GitHubInsightsPro.Services;
 using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Http.Resilience;
+using Npgsql;
 using Octokit;
 using Polly;
 using Polly.CircuitBreaker;
@@ -269,41 +270,71 @@ async Task<OrgInsights?> GetCachedOrgInsights(
     return insights;
 }
 
-// Neon/URI → Host=…; Npgsql keyword form (URI often breaks EnsureCreated / env truncation)
+// Neon URI / messy env paste → valid Npgsql connection string (escapes ; = in passwords)
 static string NormalizePostgresConnection(string connection)
 {
-    if (!connection.StartsWith("postgres://", StringComparison.OrdinalIgnoreCase) &&
-        !connection.StartsWith("postgresql://", StringComparison.OrdinalIgnoreCase))
-        return connection;
+    connection = connection.Trim().Trim('"').Trim('\'');
 
-    var uri = new Uri(connection);
-    var userInfo = uri.UserInfo.Split(':', 2);
-    var user = Uri.UnescapeDataString(userInfo[0]);
-    var password = userInfo.Length > 1 ? Uri.UnescapeDataString(userInfo[1]) : "";
-    var database = uri.AbsolutePath.Trim('/').Split('?')[0];
-    if (string.IsNullOrEmpty(database))
-        database = "neondb";
-
-    var sslMode = "Require";
-    foreach (var part in uri.Query.TrimStart('?').Split('&', StringSplitOptions.RemoveEmptyEntries))
+    if (connection.StartsWith("postgres://", StringComparison.OrdinalIgnoreCase) ||
+        connection.StartsWith("postgresql://", StringComparison.OrdinalIgnoreCase))
     {
-        var kv = part.Split('=', 2);
-        if (kv.Length >= 1 && kv[0].Equals("sslmode", StringComparison.OrdinalIgnoreCase))
+        var uri = new Uri(connection);
+        var userInfo = uri.UserInfo.Split(':', 2);
+        var user = Uri.UnescapeDataString(userInfo[0]);
+        var password = userInfo.Length > 1 ? Uri.UnescapeDataString(userInfo[1]) : "";
+        var database = uri.AbsolutePath.Trim('/').Split('?')[0];
+        if (string.IsNullOrEmpty(database))
+            database = "neondb";
+
+        var sslMode = SslMode.Require;
+        foreach (var part in uri.Query.TrimStart('?').Split('&', StringSplitOptions.RemoveEmptyEntries))
         {
-            var v = kv.Length > 1 ? kv[1] : "require";
-            sslMode = v.ToLowerInvariant() switch
+            var kv = part.Split('=', 2);
+            if (kv[0].Equals("sslmode", StringComparison.OrdinalIgnoreCase))
             {
-                "disable" => "Disable",
-                "prefer" => "Prefer",
-                "verify-ca" => "VerifyCA",
-                "verify-full" => "VerifyFull",
-                _ => "Require"
-            };
+                var v = kv.Length > 1 ? kv[1] : "require";
+                sslMode = v.ToLowerInvariant() switch
+                {
+                    "disable" => SslMode.Disable,
+                    "prefer" => SslMode.Prefer,
+                    "verify-ca" => SslMode.VerifyCA,
+                    "verify-full" => SslMode.VerifyFull,
+                    _ => SslMode.Require
+                };
+            }
         }
+
+        return new NpgsqlConnectionStringBuilder
+        {
+            Host = uri.Host,
+            Port = uri.IsDefaultPort ? 5432 : uri.Port,
+            Database = database,
+            Username = user,
+            Password = password,
+            SslMode = sslMode,
+            TrustServerCertificate = true
+        }.ConnectionString;
     }
 
-    var port = uri.IsDefaultPort ? 5432 : uri.Port;
-    return $"Host={uri.Host};Port={port};Database={database};Username={user};Password={password};SSL Mode={sslMode};Trust Server Certificate=true";
+    // Keyword form from Neon/.NET — rebuild so values are escaped; strip accidental junk
+    try
+    {
+        var b = new NpgsqlConnectionStringBuilder(connection)
+        {
+            TrustServerCertificate = true
+        };
+        if (b.SslMode == SslMode.Disable)
+            b.SslMode = SslMode.Require;
+        return b.ConnectionString;
+    }
+    catch (ArgumentException ex)
+    {
+        throw new InvalidOperationException(
+            "ConnectionStrings__Postgres is invalid for Npgsql. In Neon copy the connection string " +
+            "as URI (postgresql://…) or .NET parameters (Host=…;Username=…;Password=…;Database=…;SSL Mode=Require). " +
+            "In Render paste without quotes. If the password contains ';' or '=', prefer the URI form.",
+            ex);
+    }
 }
 
 // Render Key Value → redis://…; StackExchange.Redis wants host:port,password=…
