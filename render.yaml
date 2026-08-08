@@ -1,0 +1,56 @@
+# Blueprint: Backend API + Redis + Postgres
+# Deploy: https://dashboard.render.com/blueprints → New Blueprint → this repo
+services:
+  - type: web
+    name: github-insights-api
+    runtime: docker
+    plan: free
+    region: oregon
+    rootDir: backend
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    healthCheckPath: /health/ready
+    envVars:
+      - key: ASPNETCORE_ENVIRONMENT
+        value: Production
+      - key: ASPNETCORE_URLS
+        value: http://+:8080
+      - key: ConnectionStrings__Postgres
+        fromDatabase:
+          name: github-insights-db
+          property: connectionString
+      - key: ConnectionStrings__Redis
+        fromService:
+          type: keyvalue
+          name: github-insights-redis
+          property: connectionString
+      - key: Snapshots__IntervalHours
+        value: "6"
+      - key: GitHub__Token
+        sync: false
+      - key: App__FrontendUrl
+        sync: false
+      - key: App__PublicApiUrl
+        sync: false
+      - key: GitHub__ClientId
+        sync: false
+      - key: GitHub__ClientSecret
+        sync: false
+      - key: GitHub__RedirectUri
+        sync: false
+
+  - type: keyvalue
+    name: github-insights-redis
+    plan: free
+    region: oregon
+    maxmemoryPolicy: allkeys-lru
+    ipAllowList: []
+
+databases:
+  - name: github-insights-db
+    plan: basic-256mb
+    region: oregon
+    databaseName: github_insights
+    user: insights
+    postgresMajorVersion: "16"
+    ipAllowList: []

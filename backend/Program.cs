@@ -73,7 +73,8 @@ builder.Services.AddRateLimiter(options =>
 
 builder.Services.AddSingleton<IConnectionMultiplexer>(sp =>
 {
-    var redisConnection = builder.Configuration.GetConnectionString("Redis") ?? "localhost:6379";
+    var redisConnection = NormalizeRedisConnection(
+        builder.Configuration.GetConnectionString("Redis") ?? "localhost:6379");
     return ConnectionMultiplexer.Connect(redisConnection);
 });
 
@@ -267,6 +268,27 @@ async Task<OrgInsights?> GetCachedOrgInsights(
     }
 
     return insights;
+}
+
+// Render Key Value → redis://…; StackExchange.Redis wants host:port,password=…
+static string NormalizeRedisConnection(string connection)
+{
+    if (!connection.StartsWith("redis://", StringComparison.OrdinalIgnoreCase) &&
+        !connection.StartsWith("rediss://", StringComparison.OrdinalIgnoreCase))
+        return connection;
+
+    var uri = new Uri(connection);
+    var parts = new List<string> { $"{uri.Host}:{(uri.Port > 0 ? uri.Port : 6379)}" };
+    if (!string.IsNullOrEmpty(uri.UserInfo))
+    {
+        var userPass = uri.UserInfo.Split(':', 2);
+        var password = userPass.Length == 2 ? Uri.UnescapeDataString(userPass[1]) : Uri.UnescapeDataString(userPass[0]);
+        if (!string.IsNullOrEmpty(password))
+            parts.Add($"password={password}");
+    }
+    if (connection.StartsWith("rediss://", StringComparison.OrdinalIgnoreCase))
+        parts.Add("ssl=true");
+    return string.Join(',', parts);
 }
 
 static bool IsBrokenCircuit(Exception ex) =>
