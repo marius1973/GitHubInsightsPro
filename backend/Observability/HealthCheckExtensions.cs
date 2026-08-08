@@ -1,6 +1,7 @@
 using System.Text.Json;
 using Microsoft.AspNetCore.Diagnostics.HealthChecks;
 using Microsoft.Extensions.Diagnostics.HealthChecks;
+using StackExchange.Redis;
 
 namespace GitHubInsightsPro.Observability;
 
@@ -12,11 +13,14 @@ public static class HealthCheckExtensions
     {
         var postgres = config.GetConnectionString("Postgres")
             ?? "Host=localhost;Port=5432;Database=github_insights;Username=insights;Password=insights";
-        var redis = config.GetConnectionString("Redis") ?? "localhost:6379";
 
         services.AddHealthChecks()
             .AddNpgSql(postgres, name: "postgres", tags: ["ready", "db"])
-            .AddRedis(redis, name: "redis", tags: ["ready", "cache"]);
+            .Add(new HealthCheckRegistration(
+                name: "redis",
+                factory: sp => new MultiplexerRedisHealthCheck(sp.GetRequiredService<IConnectionMultiplexer>()),
+                failureStatus: HealthStatus.Unhealthy,
+                tags: ["ready", "cache"]));
 
         return services;
     }
